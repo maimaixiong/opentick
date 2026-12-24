@@ -120,7 +120,7 @@ bool parse_args(int argc, char** argv, Options& options) {
         std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
             usage(argv[0]);
-            return false;
+            exit(0);
         }
         if (i + 1 >= argc) {
             log_line("missing value for " + arg);

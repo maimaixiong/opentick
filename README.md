@@ -129,7 +129,7 @@ and relays live snapshots to the `crates/ctp` adapter over a loopback socket. Th
 build stays dependency-free; CTP is opt-in.
 
 ```sh
-# 1. build the bridge against your CTP SDK
+# 1. build the bridge against your CTP SDK (fetches a local copy if CTP_HOME is empty)
 make -C tools/ctp-bridge CTP_HOME=/opt/ctp
 
 # 2. run it next to OpenTick

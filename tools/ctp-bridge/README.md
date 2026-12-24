@@ -33,6 +33,12 @@ make -C tools/ctp-bridge CTP_HOME=/opt/ctp
 If your SDK names the library differently, pass `CTP_MD_LIB=/path/to/thostmduserapi_se.so`.
 The bridge does not redistribute CTP headers or binaries.
 
+If `CTP_HOME` does not contain the SDK (for example `/opt/ctp` cannot be created without
+root), the build automatically fetches a project-local copy into
+`tools/ctp-bridge/.ctp-sdk/` with [`fetch_sdk.sh`](fetch_sdk.sh). That script uses the
+ctp2rs mirror of CTP 6.7.2 by default; set `CTP_SDK_URL` to point at your broker's SDK
+mirror instead. The local copy is ignored by git.
+
 ## 2. Run the bridge
 
 ```sh
