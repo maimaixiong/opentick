@@ -3,3 +3,6 @@ build/
 user.bazelrc
 MODULE.bazel.lock
 *.log
+tools/ctp-bridge/ctp-bridge
+ctp_flow/
+ctp_history/

@@ -12,6 +12,7 @@ rattle_library(
         "//crates/engine:opentick_engine",
         "//crates/replay:opentick_replay",
         "//crates/adapters:opentick_adapters",
+        "//crates/ctp:opentick_ctp",
     ],
 )
 

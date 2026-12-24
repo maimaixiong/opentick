@@ -7,6 +7,8 @@
 #[cfg(test)]
 use opentick_adapters::{MarketDataProvider, SeedProvider};
 #[cfg(test)]
+use opentick_ctp::{parse_bars_csv, parse_catalog, parse_tick_line};
+#[cfg(test)]
 use opentick_dom::OrderBook;
 #[cfg(test)]
 use opentick_engine::{EngineError, PaperEngine};
@@ -231,4 +233,31 @@ fn partial_close_flag_and_limits() {
     }
     let over = eng.place_order(1, Side::Long, OrderKind::Limit, PRICE_SCALE / 100, 50 * PRICE_SCALE, 0, 0, 0, 4);
     assert!(match over { Err(EngineError::TooManyOrders) => true, _ => false });
+}
+
+
+#[test]
+fn ctp_catalog_and_protocol_parsing() {
+    let catalog = "symbol,tick_size,multiplier,currency,max_leverage\nrb2601,1,10,CNY,10\nau,0.02,1000\n";
+    let rb = parse_catalog(catalog, "rb2601").unwrap();
+    assert_eq!(rb.tick, 1.0);
+    assert_eq!(rb.multiplier, 10.0);
+    assert_eq!(rb.leverage, 10);
+    assert!(rb.currency == "CNY");
+    let au = parse_catalog(catalog, "au").unwrap();
+    assert_eq!(au.tick, 0.02);
+    assert_eq!(au.multiplier, 1000.0);
+    assert!(parse_catalog(catalog, "missing").is_none());
+
+    let tick = parse_tick_line("tick,rb2601,1700000000000,3500.0,3499.0,3501.0,1234,56789,20261220").unwrap();
+    assert!(tick.symbol == "rb2601");
+    assert_eq!(tick.last, 3500.0);
+    assert_eq!(tick.volume, 1234.0);
+    assert!(parse_tick_line("tick,rb2601,0,-1,0,0,0,0,0").is_none());
+    assert!(parse_tick_line("heartbeat,0").is_none());
+
+    let bars = parse_bars_csv("time,open,high,low,close,volume\n1700000000,10,11,9,10.5,100\nbad\n");
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].time, 1_700_000_000);
+    assert_eq!(bars[0].close, 10.5);
 }

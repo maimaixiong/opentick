@@ -25,6 +25,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opentick_adapters::{MarketDataProvider, SeedProvider};
+use opentick_ctp::CtpProvider;
 use opentick_dom::OrderBook;
 use opentick_engine::PaperEngine;
 use opentick_geometry::{AlertLine, DrawingKind, evaluate_line_alerts};
@@ -67,8 +68,67 @@ struct Event {
     json: String,
 }
 
+/// Which market-data source the server runs on. `OPENTICK_DATA=ctp` selects the CTP
+/// adapter; anything else keeps the built-in offline generator.
+enum MarketData {
+    Seed(SeedProvider),
+    Ctp(CtpProvider),
+}
+
+impl MarketData {
+    fn from_env() -> MarketData {
+        let mode = match std::env::var("OPENTICK_DATA") {
+            Ok(v) => v,
+            Err(_) => String::new(),
+        };
+        let trimmed = mode.trim();
+        if trimmed.eq_ignore_ascii_case("ctp") {
+            MarketData::Ctp(CtpProvider::from_env())
+        } else {
+            MarketData::Seed(SeedProvider::new())
+        }
+    }
+}
+
+impl MarketDataProvider for MarketData {
+    fn instruments(&self) -> Vec<Instrument> {
+        match self {
+            MarketData::Seed(p) => p.instruments(),
+            MarketData::Ctp(p) => p.instruments(),
+        }
+    }
+
+    fn minute_history(&self, symbol_id: u32, minutes: usize, end_sec: u64) -> Vec<Candle> {
+        match self {
+            MarketData::Seed(p) => p.minute_history(symbol_id, minutes, end_sec),
+            MarketData::Ctp(p) => p.minute_history(symbol_id, minutes, end_sec),
+        }
+    }
+
+    fn daily_history(&self, symbol_id: u32, days: usize, first_minute_sec: u64, anchor_price: f64) -> Vec<Candle> {
+        match self {
+            MarketData::Seed(p) => p.daily_history(symbol_id, days, first_minute_sec, anchor_price),
+            MarketData::Ctp(p) => p.daily_history(symbol_id, days, first_minute_sec, anchor_price),
+        }
+    }
+
+    fn next_price(&mut self, symbol_id: u32, last: f64) -> f64 {
+        match self {
+            MarketData::Seed(p) => p.next_price(symbol_id, last),
+            MarketData::Ctp(p) => p.next_price(symbol_id, last),
+        }
+    }
+
+    fn next_tick_volume(&mut self, symbol_id: u32) -> f64 {
+        match self {
+            MarketData::Seed(p) => p.next_tick_volume(symbol_id),
+            MarketData::Ctp(p) => p.next_tick_volume(symbol_id),
+        }
+    }
+}
+
 struct AppState {
-    provider: SeedProvider,
+    provider: MarketData,
     markets: Vec<Market>,
     engine: PaperEngine,
     alerts: Vec<AlertLine>,
@@ -151,13 +211,15 @@ fn tf_label(tf: Timeframe) -> &'static str {
 }
 
 fn init_state() -> AppState {
-    let provider = SeedProvider::new();
+    let provider = MarketData::from_env();
     let mut engine = PaperEngine::new();
     let mut markets: Vec<Market> = Vec::new();
     let now_sec = now_ms() / 1000;
     for inst in provider.instruments() {
         let minutes = provider.minute_history(inst.id, HISTORY_MINUTES, now_sec);
-        let first_open = if minutes.len() > 0 { minutes[0].open } else { 1.0 };
+        // With no history yet (for example a CTP session that has not ticked), keep the
+        // last price at zero so the engine refuses orders until a real price arrives.
+        let first_open = if minutes.len() > 0 { minutes[0].open } else { 0.0 };
         let first_time = if minutes.len() > 0 { minutes[0].time } else { now_sec };
         let daily_old = provider.daily_history(inst.id, DAILY_DAYS, first_time, first_open);
         let last = if minutes.len() > 0 { minutes[minutes.len() - 1].close } else { first_open };

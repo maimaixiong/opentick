@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# CTP market data: a CTP bridge process feeds this provider over a local TCP socket.
+# Keeping the CTP C++ API in its own process means the default OpenTick binary stays
+# dependency-free and still builds on machines without the CTP SDK.
+rattle_library(
+    name = "opentick_ctp",
+    deps = [
+        "@rattle//library/std",
+        "//crates/types:opentick_types",
+        "//crates/adapters:opentick_adapters",
+    ],
+    visibility = ["//visibility:public"],
+)

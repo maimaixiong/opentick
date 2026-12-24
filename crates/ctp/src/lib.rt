@@ -1,0 +1,626 @@
+//! CTP market data adapter.
+//!
+//! The CTP API is a C++ SDK that talks to brokers over the CTP protocol; it is not a
+//! historical-data service. This crate therefore connects to a small bridge process
+//! (`tools/ctp-bridge`) that owns the CTP MdApi session and relays live snapshots over
+//! a local TCP socket. The bridge speaks one CSV command/event per line:
+//!
+//!   subscribe,rb2601,au2602                 adapter -> bridge
+//!   tick,rb2601,<epoch_ms>,<last>,<bid>,<ask>,<volume>,<open_interest>,<trading_day>
+//!   heartbeat,<epoch_ms>
+//!
+//! `next_price` and `next_tick_volume` read the latest snapshot that the background
+//! reader thread stored, so the server's ticker never blocks on market data. CTP's
+//! MdApi has no history endpoint: backfill comes from optional CSV files in
+//! OPENTICK_CTP_HISTORY_DIR (`<symbol>.minute.csv`, `<symbol>.daily.csv`) with rows
+//! `time,open,high,low,close,volume`. Without those files a chart starts when the
+//! adapter starts receiving ticks, instead of showing made-up history.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use opentick_adapters::MarketDataProvider;
+use opentick_types::{Candle, Instrument, PRICE_SCALE};
+
+const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_PORT: u16 = 7700;
+/// A symbol whose last snapshot is older than this is treated as stale (NaN price, so
+/// the server skips it) instead of pinning the paper account to an old price.
+const DEFAULT_STALE_MS: u64 = 300_000;
+const DEFAULT_CATALOG: &str = "ctp_instruments.csv";
+const DEFAULT_HISTORY_DIR: &str = "ctp_history";
+const FALLBACK_TICK: f64 = 0.01;
+const FALLBACK_MULTIPLIER: f64 = 1.0;
+const READ_TIMEOUT_SECS: u64 = 10;
+const RECONNECT_MS: u64 = 1_000;
+
+/// One row of the instrument catalog: `symbol,tick_size,multiplier,currency,max_leverage`.
+pub struct CatalogRow {
+    pub tick: f64,
+    pub multiplier: f64,
+    pub currency: String,
+    pub leverage: u32,
+}
+
+/// One `tick,...` line from the bridge.
+pub struct TickLine {
+    pub symbol: String,
+    pub epoch_ms: u64,
+    pub last: f64,
+    pub bid: f64,
+    pub ask: f64,
+    pub volume: f64,
+    pub open_interest: f64,
+}
+
+#[derive(Copy, Clone)]
+struct Snapshot {
+    price: f64,
+    volume: f64,
+    updated_ms: u64,
+}
+
+struct LiveState {
+    symbols: Vec<String>,
+    snapshots: Vec<Option<Snapshot>>,
+    connected: bool,
+    last_message_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() * 1000 + (d.subsec_millis() as u64),
+        Err(_) => 0,
+    }
+}
+
+/// CTP contract IDs are letters, digits and a few separators; anything else is refused
+/// because the symbol also becomes part of a history file name.
+fn valid_symbol(s: &str) -> bool {
+    let n = s.len();
+    if n == 0 || n > 48 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i: usize = 0;
+    while i < n {
+        let b = bytes[i];
+        let letter = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+        let digit = b >= b'0' && b <= b'9';
+        if !(letter || digit || b == b'_' || b == b'-' || b == b'&' || b == b'.') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The product code is the leading letter run of a contract, e.g. `rb` for `rb2601`.
+fn product_code(symbol: &str) -> String {
+    let bytes = symbol.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let letter = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+        if !letter {
+            break;
+        }
+        i += 1;
+    }
+    if i == 0 {
+        String::from(symbol)
+    } else {
+        String::from(&symbol[..i])
+    }
+}
+
+/// Finds a row in the catalog for `key` (a contract, or a product prefix such as `rb`).
+pub fn parse_catalog(text: &str, key: &str) -> Option<CatalogRow> {
+    for line in text.split('\n') {
+        let t = line.trim();
+        if t.len() == 0 || t.starts_with('#') {
+            continue;
+        }
+        let mut parts = t.split(',');
+        let symbol = match parts.next() {
+            Some(v) => v.trim(),
+            None => continue,
+        };
+        if symbol != key {
+            continue;
+        }
+        let tick = match parts.next() {
+            Some(v) => match v.trim().parse::<f64>() {
+                Ok(x) => x,
+                Err(_) => continue,
+            },
+            None => continue,
+        };
+        let multiplier = match parts.next() {
+            Some(v) => match v.trim().parse::<f64>() {
+                Ok(x) => x,
+                Err(_) => continue,
+            },
+            None => continue,
+        };
+        if !(tick.is_finite() && tick > 0.0 && multiplier.is_finite() && multiplier > 0.0) {
+            continue;
+        }
+        let currency = match parts.next() {
+            Some(v) => {
+                let c = v.trim();
+                if c.len() > 0 { String::from(c) } else { String::from("CNY") }
+            }
+            None => String::from("CNY"),
+        };
+        let leverage = match parts.next() {
+            Some(v) => match v.trim().parse::<u32>() {
+                Ok(n) => if n > 0 && n <= 100 { n } else { 10 },
+                Err(_) => 10,
+            },
+            None => 10,
+        };
+        return Some(CatalogRow { tick, multiplier, currency, leverage });
+    }
+    None
+}
+
+fn parse_f64_field(field: Option<&str>) -> Option<f64> {
+    let v = field?;
+    match v.trim().parse::<f64>() {
+        Ok(x) => Some(x),
+        Err(_) => None,
+    }
+}
+
+/// Parses `time,open,high,low,close,volume` rows, skipping headers and bad lines.
+pub fn parse_bars_csv(text: &str) -> Vec<Candle> {
+    let mut out: Vec<Candle> = Vec::new();
+    for line in text.split('\n') {
+        let t = line.trim();
+        if t.len() == 0 || t.starts_with('#') {
+            continue;
+        }
+        let mut parts = t.split(',');
+        let time_s = match parts.next() {
+            Some(v) => v.trim(),
+            None => continue,
+        };
+        if time_s == "time" {
+            continue;
+        }
+        let time = match time_s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let open = match parse_f64_field(parts.next()) {
+            Some(v) => v,
+            None => continue,
+        };
+        let high = match parse_f64_field(parts.next()) {
+            Some(v) => v,
+            None => continue,
+        };
+        let low = match parse_f64_field(parts.next()) {
+            Some(v) => v,
+            None => continue,
+        };
+        let close = match parse_f64_field(parts.next()) {
+            Some(v) => v,
+            None => continue,
+        };
+        let volume = match parse_f64_field(parts.next()) {
+            Some(v) => v,
+            None => continue,
+        };
+        let prices_ok = open.is_finite() && high.is_finite() && low.is_finite() && close.is_finite();
+        if !prices_ok || open <= 0.0 || high <= 0.0 || low <= 0.0 || close <= 0.0 {
+            continue;
+        }
+        if high < low || !volume.is_finite() || volume < 0.0 {
+            continue;
+        }
+        out.push(Candle { time, open, high, low, close, volume });
+    }
+    out
+}
+
+/// Parses `tick,symbol,epoch_ms,last,bid,ask,volume,open_interest,trading_day`.
+pub fn parse_tick_line(line: &str) -> Option<TickLine> {
+    let mut parts = line.split(',');
+    let kind = parts.next()?;
+    if kind.trim() != "tick" {
+        return None;
+    }
+    let symbol = parts.next()?.trim();
+    if !valid_symbol(symbol) {
+        return None;
+    }
+    let epoch_ms = parts.next()?.trim().parse::<u64>().ok()?;
+    let last = parts.next()?.trim().parse::<f64>().ok()?;
+    if !last.is_finite() || last <= 0.0 {
+        return None;
+    }
+    let raw_bid = parts.next()?.trim().parse::<f64>().ok()?;
+    let raw_ask = parts.next()?.trim().parse::<f64>().ok()?;
+    let raw_volume = parts.next()?.trim().parse::<f64>().ok()?;
+    let raw_oi = parts.next()?.trim().parse::<f64>().ok()?;
+    let bid = if raw_bid.is_finite() && raw_bid > 0.0 { raw_bid } else { 0.0 };
+    let ask = if raw_ask.is_finite() && raw_ask > 0.0 { raw_ask } else { 0.0 };
+    let volume = if raw_volume.is_finite() && raw_volume > 0.0 { raw_volume } else { 0.0 };
+    let open_interest = if raw_oi.is_finite() && raw_oi > 0.0 { raw_oi } else { 0.0 };
+    Some(TickLine {
+        symbol: String::from(symbol),
+        epoch_ms,
+        last,
+        bid,
+        ask,
+        volume,
+        open_interest,
+    })
+}
+
+fn symbol_index(symbols: &Vec<String>, symbol: &str) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < symbols.len() {
+        if symbols[i] == symbol {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn apply_line(line: &str, shared: &Arc<Mutex<LiveState>>) {
+    if !line.starts_with("tick,") {
+        return;
+    }
+    let tick = match parse_tick_line(line) {
+        Some(t) => t,
+        None => return,
+    };
+    let now = now_ms();
+    // Use the bridge's timestamp when it is plausible, so an old snapshot sent right
+    // after a reconnect is stale immediately instead of looking like a fresh tick.
+    let updated_ms = if tick.epoch_ms > 0 && tick.epoch_ms <= now + 300_000 {
+        tick.epoch_ms
+    } else {
+        now
+    };
+    let mut st = shared.lock();
+    let idx = match symbol_index(&st.symbols, &tick.symbol) {
+        Some(i) => i,
+        None => return,
+    };
+    st.snapshots[idx] = Some(Snapshot {
+        price: tick.last,
+        volume: tick.volume,
+        updated_ms,
+    });
+}
+
+fn subscriptions_line(symbols: &Vec<String>) -> String {
+    let mut line = String::from("subscribe");
+    let mut i: usize = 0;
+    while i < symbols.len() {
+        line.push(',');
+        line.push_str(&symbols[i]);
+        i += 1;
+    }
+    line.push('\n');
+    line
+}
+
+fn reader_loop(host: String, port: u16, subscribe: String, shared: Arc<Mutex<LiveState>>) {
+    loop {
+        let addr = format!("{}:{}", host, port);
+        match TcpStream::connect(addr.as_str()) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(READ_TIMEOUT_SECS)));
+                let _ = stream.write_all(subscribe.as_bytes());
+                {
+                    let mut st = shared.lock();
+                    st.connected = true;
+                    st.last_message_ms = now_ms();
+                }
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let t = line.trim();
+                            if t.len() > 0 {
+                                apply_line(t, &shared);
+                            }
+                            let mut st = shared.lock();
+                            st.last_message_ms = now_ms();
+                        }
+                        Err(_) => break,
+                    }
+                }
+                {
+                    let mut st = shared.lock();
+                    st.connected = false;
+                }
+                eprintln!("opentick: CTP bridge connection lost, retrying at {}", addr);
+            }
+            Err(_) => {
+                // The bridge may not be running yet. Keep retrying quietly once per second.
+            }
+        }
+        thread::sleep(Duration::from_millis(RECONNECT_MS));
+    }
+}
+
+/// A live CTP provider. Construct it with [`CtpProvider::from_env`].
+pub struct CtpProvider {
+    catalog: Vec<Instrument>,
+    minute_history: Vec<Vec<Candle>>,
+    daily_history: Vec<Vec<Candle>>,
+    state: Arc<Mutex<LiveState>>,
+    last_volume: Vec<Option<f64>>,
+    stale_ms: u64,
+}
+
+fn load_bars(path: &str) -> Vec<Candle> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse_bars_csv(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn tail_ending_at(bars: &Vec<Candle>, max: usize, end_sec: u64) -> Vec<Candle> {
+    let n = bars.len();
+    let mut end: usize = 0;
+    while end < n && bars[end].time <= end_sec {
+        end += 1;
+    }
+    let start = if end > max { end - max } else { 0 };
+    bars[start..end].to_vec()
+}
+
+fn tail_before(bars: &Vec<Candle>, max: usize, before_sec: u64) -> Vec<Candle> {
+    let n = bars.len();
+    let mut end: usize = 0;
+    while end < n && bars[end].time < before_sec {
+        end += 1;
+    }
+    let start = if end > max { end - max } else { 0 };
+    bars[start..end].to_vec()
+}
+
+impl CtpProvider {
+    /// Builds the provider from the environment:
+    ///
+    /// - `OPENTICK_CTP_SYMBOLS` (required): comma-separated CTP contracts, e.g. `rb2601,au2602`
+    /// - `OPENTICK_CTP_HOST` (default `127.0.0.1`), `OPENTICK_CTP_PORT` (default `7700`)
+    /// - `OPENTICK_CTP_CATALOG` (default `ctp_instruments.csv`)
+    /// - `OPENTICK_CTP_HISTORY_DIR` (default `ctp_history`)
+    /// - `OPENTICK_CTP_STALE_MS` (default `300000`)
+    pub fn from_env() -> CtpProvider {
+        let host = match std::env::var("OPENTICK_CTP_HOST") {
+            Ok(v) => if v.trim().len() > 0 { String::from(v.trim()) } else { String::from(DEFAULT_HOST) },
+            Err(_) => String::from(DEFAULT_HOST),
+        };
+        let port = match std::env::var("OPENTICK_CTP_PORT") {
+            Ok(v) => match v.trim().parse::<u16>() {
+                Ok(p) => p,
+                Err(_) => DEFAULT_PORT,
+            },
+            Err(_) => DEFAULT_PORT,
+        };
+        let stale_ms = match std::env::var("OPENTICK_CTP_STALE_MS") {
+            Ok(v) => match v.trim().parse::<u64>() {
+                Ok(ms) => if ms >= 1_000 { ms } else { DEFAULT_STALE_MS },
+                Err(_) => DEFAULT_STALE_MS,
+            },
+            Err(_) => DEFAULT_STALE_MS,
+        };
+        let catalog_path = match std::env::var("OPENTICK_CTP_CATALOG") {
+            Ok(v) => if v.trim().len() > 0 { String::from(v.trim()) } else { String::from(DEFAULT_CATALOG) },
+            Err(_) => String::from(DEFAULT_CATALOG),
+        };
+        let history_dir = match std::env::var("OPENTICK_CTP_HISTORY_DIR") {
+            Ok(v) => if v.trim().len() > 0 { String::from(v.trim()) } else { String::from(DEFAULT_HISTORY_DIR) },
+            Err(_) => String::from(DEFAULT_HISTORY_DIR),
+        };
+
+        let raw_symbols = match std::env::var("OPENTICK_CTP_SYMBOLS") {
+            Ok(v) => v,
+            Err(_) => String::new(),
+        };
+        let mut symbols: Vec<String> = Vec::new();
+        for part in raw_symbols.split(',') {
+            let s = part.trim();
+            if !valid_symbol(s) {
+                continue;
+            }
+            let mut duplicate = false;
+            let mut j: usize = 0;
+            while j < symbols.len() {
+                if symbols[j] == s {
+                    duplicate = true;
+                }
+                j += 1;
+            }
+            if !duplicate {
+                symbols.push(String::from(s));
+            }
+        }
+        if symbols.len() == 0 {
+            eprintln!("opentick: CTP data needs OPENTICK_CTP_SYMBOLS, for example OPENTICK_CTP_SYMBOLS=rb2601,au2602");
+        }
+
+        let catalog_text = match fs::read_to_string(catalog_path.as_str()) {
+            Ok(t) => t,
+            Err(_) => String::from(""),
+        };
+
+        let mut catalog: Vec<Instrument> = Vec::new();
+        let mut minute_history: Vec<Vec<Candle>> = Vec::new();
+        let mut daily_history: Vec<Vec<Candle>> = Vec::new();
+        let mut i: usize = 0;
+        while i < symbols.len() {
+            let symbol = symbols[i].clone();
+            let product = product_code(&symbol);
+            let row = match parse_catalog(&catalog_text, &symbol) {
+                Some(r) => Some(r),
+                None => parse_catalog(&catalog_text, &product),
+            };
+            let (tick, multiplier, currency, leverage) = match row {
+                Some(r) => (r.tick, r.multiplier, r.currency, r.leverage),
+                None => {
+                    eprintln!(
+                        "opentick: CTP has no catalog row for {} (using tick {} and multiplier {}); set OPENTICK_CTP_CATALOG",
+                        symbol, FALLBACK_TICK, FALLBACK_MULTIPLIER
+                    );
+                    (FALLBACK_TICK, FALLBACK_MULTIPLIER, String::from("CNY"), 10)
+                }
+            };
+            let mut tick_micro = (tick * (PRICE_SCALE as f64)).round() as i64;
+            if tick_micro <= 0 {
+                tick_micro = (FALLBACK_TICK * (PRICE_SCALE as f64)).round() as i64;
+            }
+            let mut contract_micro = (multiplier * (PRICE_SCALE as f64)).round() as i64;
+            if contract_micro <= 0 {
+                contract_micro = PRICE_SCALE;
+            }
+            catalog.push(Instrument {
+                id: (i + 1) as u32,
+                symbol: symbol.clone(),
+                base_asset: product,
+                quote_asset: currency,
+                tick_size_micro: tick_micro,
+                contract_size_micro: contract_micro,
+                max_leverage: leverage,
+            });
+            let minute_path = format!("{}/{}.minute.csv", history_dir, symbol);
+            let daily_path = format!("{}/{}.daily.csv", history_dir, symbol);
+            minute_history.push(load_bars(minute_path.as_str()));
+            daily_history.push(load_bars(daily_path.as_str()));
+            i += 1;
+        }
+
+        let count = symbols.len();
+        let mut snapshots: Vec<Option<Snapshot>> = Vec::new();
+        let mut last_volume: Vec<Option<f64>> = Vec::new();
+        let mut k: usize = 0;
+        while k < count {
+            snapshots.push(None);
+            last_volume.push(None);
+            k += 1;
+        }
+        let state = Arc::new(Mutex::new(LiveState {
+            symbols: symbols.clone(),
+            snapshots,
+            connected: false,
+            last_message_ms: 0,
+        }));
+        let subscribe = subscriptions_line(&symbols);
+        if symbols.len() > 0 {
+            eprintln!("opentick: CTP data for {} symbol(s) from bridge {}:{}", symbols.len(), host, port);
+        }
+        let shared = Arc::clone(&state);
+        let _reader = thread::spawn(move || {
+            reader_loop(host, port, subscribe, shared);
+        });
+
+        CtpProvider {
+            catalog,
+            minute_history,
+            daily_history,
+            state,
+            last_volume,
+            stale_ms,
+        }
+    }
+
+    fn slot(&self, symbol_id: u32) -> Option<usize> {
+        if symbol_id == 0 {
+            return None;
+        }
+        let idx = (symbol_id - 1) as usize;
+        if idx < self.catalog.len() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+}
+
+impl MarketDataProvider for CtpProvider {
+    fn instruments(&self) -> Vec<Instrument> {
+        self.catalog.clone()
+    }
+
+    fn minute_history(&self, symbol_id: u32, minutes: usize, end_sec: u64) -> Vec<Candle> {
+        match self.slot(symbol_id) {
+            Some(idx) => tail_ending_at(&self.minute_history[idx], minutes, end_sec),
+            None => Vec::new(),
+        }
+    }
+
+    fn daily_history(&self, symbol_id: u32, days: usize, first_minute_sec: u64, _anchor_price: f64) -> Vec<Candle> {
+        match self.slot(symbol_id) {
+            Some(idx) => tail_before(&self.daily_history[idx], days, first_minute_sec),
+            None => Vec::new(),
+        }
+    }
+
+    fn next_price(&mut self, symbol_id: u32, _last: f64) -> f64 {
+        let idx = match self.slot(symbol_id) {
+            Some(i) => i,
+            None => return f64::NAN,
+        };
+        let st = self.state.lock();
+        if !st.connected {
+            return f64::NAN;
+        }
+        let now = now_ms();
+        if st.last_message_ms == 0 || (now > st.last_message_ms && now - st.last_message_ms > self.stale_ms) {
+            return f64::NAN;
+        }
+        let snap = match st.snapshots[idx] {
+            Some(s) => s,
+            None => return f64::NAN,
+        };
+        if now > snap.updated_ms && now - snap.updated_ms > self.stale_ms {
+            return f64::NAN;
+        }
+        if snap.price.is_finite() && snap.price > 0.0 {
+            snap.price
+        } else {
+            f64::NAN
+        }
+    }
+
+    fn next_tick_volume(&mut self, symbol_id: u32) -> f64 {
+        let idx = match self.slot(symbol_id) {
+            Some(i) => i,
+            None => return 0.0,
+        };
+        let current = {
+            let st = self.state.lock();
+            match st.snapshots[idx] {
+                Some(s) => s.volume,
+                None => return 0.0,
+            }
+        };
+        let previous = self.last_volume[idx];
+        self.last_volume[idx] = Some(current);
+        let delta = match previous {
+            Some(prev) => if current >= prev { current - prev } else { current },
+            None => 0.0,
+        };
+        if delta.is_finite() && delta >= 0.0 { delta } else { 0.0 }
+    }
+}

@@ -121,6 +121,35 @@ docker run --rm -p 127.0.0.1:8080:8080 opentick   # local only; add -e OPENTICK_
 
 The image is built `FROM scratch`: it holds the binary and nothing else.
 
+### CTP market data (Chinese futures)
+
+OpenTick can chart CTP instruments through a small bridge process. The CTP `MdApi` is a
+C++ SDK, so [`tools/ctp-bridge`](tools/ctp-bridge) owns the CTP login and subscriptions
+and relays live snapshots to the `crates/ctp` adapter over a loopback socket. The default
+build stays dependency-free; CTP is opt-in.
+
+```sh
+# 1. build the bridge against your CTP SDK
+make -C tools/ctp-bridge CTP_HOME=/opt/ctp
+
+# 2. run it next to OpenTick
+tools/ctp-bridge/ctp-bridge \
+  --front tcp://FRONT_HOST:PORT --broker 9999 --user USER --password PASSWORD \
+  --symbols rb2601,au2602 --flow ./ctp_flow/
+
+# 3. start OpenTick on CTP data
+OPENTICK_DATA=ctp OPENTICK_CTP_SYMBOLS=rb2601,au2602 \
+OPENTICK_CTP_CATALOG=tools/ctp-bridge/ctp_instruments.sample.csv \
+bazel run //crates/server:opentick
+```
+
+CTP `MdApi` sends real-time snapshots, not historical bars. Put optional
+`<symbol>.minute.csv` and `<symbol>.daily.csv` files in `ctp_history/` (or
+`OPENTICK_CTP_HISTORY_DIR`) to backfill; otherwise a chart starts at the first live tick.
+Orders stay in the paper-trading engine and never reach CTP. The bridge has no
+authentication, so keep it on loopback. See [`tools/ctp-bridge/README.md`](tools/ctp-bridge/README.md)
+for the protocol, catalog and history formats, and a synthetic test server.
+
 ## Tests
 
 ```sh
@@ -142,6 +171,7 @@ crates/
 ├── engine/       Paper-trading engine: orders, margin, fees, SL/TP, fixed-point PnL
 ├── replay/       Bar replay controller: play, pause, step, seek, speed
 ├── adapters/     MarketDataProvider trait and the built-in offline data provider
+├── ctp/          CTP market-data adapter (talks to tools/ctp-bridge over TCP)
 └── server/       HTTP/1.1 + Server-Sent Events server, JSON API, embedded UI
 tests/            Conformance tests (rattle_test)
 web/              Terminal UI source and the browser engine

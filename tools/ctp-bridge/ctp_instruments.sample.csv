@@ -1,0 +1,28 @@
+# instrument catalog for OpenTick's CTP adapter.
+# Columns: symbol,tick_size,multiplier,currency,max_leverage
+# A row may name a product (rb) to cover every contract of that product, or a
+# specific contract (rb2601) to override it. Verify these values against your broker
+# before trading; tick size is the minimum price step and multiplier is contracts per lot.
+rb,1,10,CNY,10
+hc,1,10,CNY,10
+cu,10,5,CNY,10
+al,5,5,CNY,10
+zn,5,5,CNY,10
+au,0.02,1000,CNY,10
+ag,1,15,CNY,10
+ru,5,10,CNY,10
+i,0.5,100,CNY,10
+j,0.5,100,CNY,10
+jm,0.5,60,CNY,10
+m,1,10,CNY,10
+y,2,10,CNY,10
+SR,1,10,CNY,10
+CF,5,5,CNY,10
+TA,2,5,CNY,10
+MA,1,10,CNY,10
+IF,0.2,300,CNY,10
+IH,0.2,300,CNY,10
+IC,0.2,200,CNY,10
+T,0.005,10000,CNY,10
+TF,0.005,10000,CNY,10
+sc,0.1,1000,CNY,10
