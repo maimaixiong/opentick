@@ -164,6 +164,8 @@ bazel run //crates/server:opentick
 
 The channel is required (or `CTPCMD_CHANNEL`) so a live one is not picked silently.
 
+完整的中文配置、协议、安全、历史回填和故障排查说明见 [`docs/CTP.md`](docs/CTP.md)。
+
 ## Tests
 
 ```sh

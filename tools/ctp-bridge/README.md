@@ -141,3 +141,5 @@ The mock generates prices; it is not CTP data and not for trading.
 - This bridge does not crawl historical data from CTP; use the CSV backfill files above.
 - A bridge restart reconnects to CTP, but OpenTick history kept in memory only starts
   again from the next live tick unless the CSV files are present.
+
+中文完整说明（配置、协议、安全、历史回填、故障排查）：[`docs/CTP.md`](../../docs/CTP.md)。

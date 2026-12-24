@@ -92,3 +92,5 @@ python3 -m unittest discover -s tools/ctpcmd-bridge -p 'test_*.py'
 | History | CSV backfill | CSV backfill |
 
 Neither bridge supplies history, and neither sends orders to CTP.
+
+中文完整说明（配置、协议、安全、历史回填、故障排查）：[`docs/CTP.md`](../../docs/CTP.md)。
