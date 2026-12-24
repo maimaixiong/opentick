@@ -7,3 +7,5 @@ tools/ctp-bridge/ctp-bridge
 ctp_flow/
 ctp_history/
 .ctp-sdk/
+__pycache__/
+*.pyc

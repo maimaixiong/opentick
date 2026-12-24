@@ -150,11 +150,26 @@ Orders stay in the paper-trading engine and never reach CTP. The bridge has no
 authentication, so keep it on loopback. See [`tools/ctp-bridge/README.md`](tools/ctp-bridge/README.md)
 for the protocol, catalog and history formats, and a synthetic test server.
 
+If you already have openctp's `ctpcmd` installed, [`tools/ctpcmd-bridge`](tools/ctpcmd-bridge)
+is a Python alternative that runs `ctpprice subscribe` and speaks the same protocol, so
+the Rattle adapter does not change. It only calls `ctpprice` (market data), never
+`ctporder`:
+
+```sh
+python3 tools/ctpcmd-bridge/ctpcmd_bridge.py --channel SimNow-Sim --symbols ag2702,rb2605
+OPENTICK_DATA=ctp OPENTICK_CTP_SYMBOLS=ag2702,rb2605 \
+OPENTICK_CTP_CATALOG=tools/ctp-bridge/ctp_instruments.sample.csv \
+bazel run //crates/server:opentick
+```
+
+The channel is required (or `CTPCMD_CHANNEL`) so a live one is not picked silently.
+
 ## Tests
 
 ```sh
 bazel test //tests:conformance_test     # Rattle: indicators, engine, orders, book, alerts, replay, data
 node web/engine.test.mjs                # the browser engine, held to the same numbers
+python3 -m unittest discover -s tools/ctpcmd-bridge -p 'test_*.py'  # ctpcmd bridge parsing
 ```
 
 CI runs the browser engine tests and checks that the built page matches its sources on every push.
@@ -175,7 +190,7 @@ crates/
 └── server/       HTTP/1.1 + Server-Sent Events server, JSON API, embedded UI
 tests/            Conformance tests (rattle_test)
 web/              Terminal UI source and the browser engine
-tools/            build_html.py (builds the page), dev-server.mjs (UI work without Rattle)
+tools/            build_html.py, dev-server.mjs, ctp-bridge/ and ctpcmd-bridge/ (CTP data)
 docs/             GitHub Pages demo
 ```
 

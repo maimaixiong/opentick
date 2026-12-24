@@ -15,6 +15,8 @@ jobs:
           node-version: 22
       - name: Engine tests (same numbers as tests/src/lib.rt)
         run: node web/engine.test.mjs
+      - name: CTP ctpcmd bridge parser tests
+        run: python3 -m unittest discover -s tools/ctpcmd-bridge -p 'test_*.py'
       - name: Built page matches its sources
         run: |
           python3 tools/build_html.py

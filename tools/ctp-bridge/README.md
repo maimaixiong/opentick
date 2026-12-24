@@ -12,6 +12,10 @@ CTP broker ──CTP protocol──> ctp-bridge (C++ MdApi) ──line protocol�
 The default OpenTick build stays dependency-free: CTP support only starts when
 `OPENTICK_DATA=ctp`, and the bridge is the only part that links the CTP SDK.
 
+If you already have openctp's `ctpcmd` installed, [`../ctpcmd-bridge`](../ctpcmd-bridge)
+is an alternative that runs `ctpprice subscribe` and speaks the same protocol; it needs
+no CTP SDK or C++ build. This page describes the self-contained C++ bridge.
+
 ## 1. Build the bridge
 
 Get the CTP SDK from your broker, SimNow/OpenCTP, or the exchange vendor. The Linux
