@@ -8,6 +8,7 @@
 - 启用方式：默认仍使用内置离线行情；设置 `OPENTICK_DATA=ctp` 后使用 CTP 行情
 - 范围：**只接入 CTP 行情（MdApi）**，不接入交易下单
 - 交易：OpenTick 的纸面交易引擎保持不变，订单不会发送到 CTP
+- 具体启动、局域网访问和 systemd 部署步骤见 [`DEPLOY.md`](DEPLOY.md)
 
 ---
 
