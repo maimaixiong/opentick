@@ -294,7 +294,7 @@ fn apply_line(line: &str, shared: &Arc<Mutex<LiveState>>) {
     } else {
         now
     };
-    let mut st = shared.lock();
+    let mut st = shared.lock().unwrap();
     let idx = match symbol_index(&st.symbols, &tick.symbol) {
         Some(i) => i,
         None => return,
@@ -326,7 +326,7 @@ fn reader_loop(host: String, port: u16, subscribe: String, shared: Arc<Mutex<Liv
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(READ_TIMEOUT_SECS)));
                 let _ = stream.write_all(subscribe.as_bytes());
                 {
-                    let mut st = shared.lock();
+                    let mut st = shared.lock().unwrap();
                     st.connected = true;
                     st.last_message_ms = now_ms();
                 }
@@ -341,14 +341,14 @@ fn reader_loop(host: String, port: u16, subscribe: String, shared: Arc<Mutex<Liv
                             if t.len() > 0 {
                                 apply_line(t, &shared);
                             }
-                            let mut st = shared.lock();
+                            let mut st = shared.lock().unwrap();
                             st.last_message_ms = now_ms();
                         }
                         Err(_) => break,
                     }
                 }
                 {
-                    let mut st = shared.lock();
+                    let mut st = shared.lock().unwrap();
                     st.connected = false;
                 }
                 eprintln!("opentick: CTP bridge connection lost, retrying at {}", addr);
@@ -581,7 +581,7 @@ impl MarketDataProvider for CtpProvider {
             Some(i) => i,
             None => return f64::NAN,
         };
-        let st = self.state.lock();
+        let st = self.state.lock().unwrap();
         if !st.connected {
             return f64::NAN;
         }
@@ -609,7 +609,7 @@ impl MarketDataProvider for CtpProvider {
             None => return 0.0,
         };
         let current = {
-            let st = self.state.lock();
+            let st = self.state.lock().unwrap();
             match st.snapshots[idx] {
                 Some(s) => s.volume,
                 None => return 0.0,

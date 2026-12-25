@@ -838,7 +838,7 @@ fn handle_replay(stream: &mut TcpStream, st: &mut AppState, query: &str, is_post
 
 fn handle_stream(mut stream: TcpStream, shared: Arc<Mutex<AppState>>, counters: Arc<Mutex<Counters>>) {
     let admitted = {
-        let mut c = counters.lock();
+        let mut c = counters.lock().unwrap();
         if c.streams >= MAX_STREAMS {
             false
         } else {
@@ -850,7 +850,7 @@ fn handle_stream(mut stream: TcpStream, shared: Arc<Mutex<AppState>>, counters: 
         return http::write_error(&mut stream, "503 Service Unavailable", "Too many live streams are open; close another tab and try again");
     }
     stream_events(&mut stream, &shared);
-    let mut c = counters.lock();
+    let mut c = counters.lock().unwrap();
     c.streams -= 1;
 }
 
@@ -859,14 +859,14 @@ fn stream_events(stream: &mut TcpStream, shared: &Arc<Mutex<AppState>>) {
         return;
     }
     let mut last_seq: u64 = {
-        let guard = shared.lock();
+        let guard = shared.lock().unwrap();
         guard.next_seq - 1
     };
     loop {
         // The payload is built while holding the lock, and the lock is released at the end
         // of this block, before the socket write: a slow client never holds up the ticker.
         let payload = {
-            let guard = shared.lock();
+            let guard = shared.lock().unwrap();
             let st: &AppState = &*guard;
             let mut s = String::with_capacity(1024);
             s.push_str("{\"t\":");
@@ -1037,7 +1037,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<AppState>>, cfg: Arc<C
         return handle_stream(stream, shared, counters);
     }
 
-    let mut guard = shared.lock();
+    let mut guard = shared.lock().unwrap();
     let st: &mut AppState = &mut *guard;
     match (is_get, is_post, path) {
         (true, _, "/api/instruments") => handle_instruments(&mut stream, st),
@@ -1180,7 +1180,7 @@ fn main() {
         loop {
             thread::sleep(Duration::from_millis(TICK_MS));
             let t_ms = now_ms();
-            let mut guard = ticker_state.lock();
+            let mut guard = ticker_state.lock().unwrap();
             tick(&mut *guard, t_ms);
         }
     });
@@ -1198,7 +1198,7 @@ fn main() {
     for conn in listener.incoming() {
         if let Ok(mut stream) = conn {
             let admitted = {
-                let mut c = counters.lock();
+                let mut c = counters.lock().unwrap();
                 if c.connections >= MAX_CONNECTIONS {
                     false
                 } else {
@@ -1216,7 +1216,7 @@ fn main() {
             let ct = Arc::clone(&counters);
             let _ = thread::spawn(move || {
                 handle_client(stream, st, cf, Arc::clone(&ct));
-                let mut c = ct.lock();
+                let mut c = ct.lock().unwrap();
                 c.connections -= 1;
             });
         }
